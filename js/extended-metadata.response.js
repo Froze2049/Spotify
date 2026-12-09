@@ -222,8 +222,14 @@
 	try {
 		const isQX = typeof $task !== "undefined";
 		const raw = isQX ? new Uint8Array($response.bodyBytes ?? []) : $response.body instanceof Uint8Array ? $response.body : new Uint8Array($response.body ?? []);
-		const res = patchBatchedExtensionResponse(raw);
-		console.log(`[ExtendedMetadata] kinds=${JSON.stringify(res.kinds)} uris=${JSON.stringify(res.uris)} patched=${res.patchedTracks} len=${raw.length}->${res.bytes.length}`);
+		const reqUrl = typeof $request !== "undefined" ? String($request?.url || "") : "";
+		const isDirectTrack = reqUrl.includes("/metadata/4/track/");
+		const res = isDirectTrack ? patchTrackHasLyrics(raw) : patchBatchedExtensionResponse(raw);
+		if (isDirectTrack) {
+			console.log(`[TrackMetadata] patched=${res.modified ? 1 : 0} len=${raw.length}->${res.bytes.length}`);
+		} else {
+			console.log(`[ExtendedMetadata] kinds=${JSON.stringify(res.kinds)} uris=${JSON.stringify(res.uris)} patched=${res.patchedTracks} len=${raw.length}->${res.bytes.length}`);
+		}
 		if (res.modified) {
 			if (isQX) {
 				$done({ bodyBytes: res.bytes.buffer.slice(res.bytes.byteOffset, res.bytes.byteOffset + res.bytes.byteLength) });
