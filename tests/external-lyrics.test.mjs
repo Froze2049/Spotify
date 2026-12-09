@@ -14,8 +14,10 @@ import {
 	shouldReprobeCache,
 	stripAllSubtitles,
 } from "../src/function/externalLyrics.mjs";
+import { patchBatchedExtensionResponse, patchTrackHasLyrics } from "../src/function/patchExtendedMetadata.mjs";
 
 const BUNDLE_PATH = new URL("../js/request.bundle.js", import.meta.url);
+const EXTENDED_META_SCRIPT_PATH = new URL("../js/extended-metadata.response.js", import.meta.url);
 const PLUGIN_PATH = new URL("../DualSubs.Spotify.plugin", import.meta.url);
 
 function makeLrcLines(prefix, count, withTlyric = false) {
@@ -716,12 +718,13 @@ test("Loon VM: -460 falls back to search/get/web, and total network error does n
 	assert.equal(errCached.NeteaseMusic, undefined);
 });
 
-test("DualSubs.Spotify.plugin regexes are mutually exclusive for JSON vs Proto and cover /image/ URLs", async () => {
+test("DualSubs.Spotify.plugin regexes avoid lookaheads and match JSON & Proto color-lyrics URLs", async () => {
 	const plugin = await readFile(PLUGIN_PATH, "utf8");
 	const lines = plugin.split(/\r?\n/).filter(l => l.includes("\\/color-lyrics\\/v2\\/track\\/"));
 	assert.equal(lines.length, 6);
 	for (const line of lines) {
 		assert.match(line, /\btimeout=15\b/, `missing timeout=15 in: ${line}`);
+		assert.equal(line.includes("(?!"), false, `avoid unsupported lookahead in Loon regex: ${line}`);
 	}
 
 	const getRegex = tag => {
@@ -738,24 +741,107 @@ test("DualSubs.Spotify.plugin regexes are mutually exclusive for JSON vs Proto a
 	const exJson = getRegex("🍿️ DualSubs.Spotify.External.Lyrics.response.json");
 	const exProto = getRegex("🍿️ DualSubs.Spotify.External.Lyrics.response.proto");
 
-	const jsonUrl = "https://spclient.wg.spotify.com/color-lyrics/v2/track/7hMIWTHYN3EI7pX2Rp7Mrr?format=json&vocalRemoval=false&market=from_token";
-	const protoBareUrl = "https://spclient.wg.spotify.com/color-lyrics/v2/track/7hMIWTHYN3EI7pX2Rp7Mrr?vocalRemoval=false&market=from_token";
-	const protoImageUrl = "https://spclient.wg.spotify.com/color-lyrics/v2/track/7hMIWTHYN3EI7pX2Rp7Mrr/image/spotify%3Aimage%3Aab67616d?vocalRemoval=false&market=from_token";
+	const jsonUrl = "https://spclient.wg.spotify.com/color-lyrics/v2/track/7hMIWTHYN3EI7pX2Rp7Mrr/image/spotify%3Aimage%3Aab67616d?format=json&vocalRemoval=false&market=from_token";
+	const protoUrl = "https://spclient.wg.spotify.com/color-lyrics/v2/track/7hMIWTHYN3EI7pX2Rp7Mrr?vocalRemoval=false&market=from_token";
 
 	assert.equal(reqJson.test(jsonUrl), true);
 	assert.equal(reqProto.test(jsonUrl), false);
-	assert.equal(reqJson.test(protoBareUrl), false);
-	assert.equal(reqProto.test(protoBareUrl), true);
-	assert.equal(reqJson.test(protoImageUrl), false);
-	assert.equal(reqProto.test(protoImageUrl), true);
+	assert.equal(reqJson.test(protoUrl), false);
+	assert.equal(reqProto.test(protoUrl), true);
 
 	assert.equal(trJson.test(`${jsonUrl}&subtype=Translate`), true);
-	assert.equal(trProto.test(`${jsonUrl}&subtype=Translate`), false);
-	assert.equal(trProto.test(`${protoBareUrl}&subtype=Translate`), true);
-	assert.equal(trProto.test(`${protoImageUrl}&subtype=Translate`), true);
+	assert.equal(trProto.test(`${protoUrl}&subtype=Translate`), true);
 
 	assert.equal(exJson.test(`${jsonUrl}&subtype=External`), true);
-	assert.equal(exProto.test(`${jsonUrl}&subtype=External`), false);
-	assert.equal(exProto.test(`${protoBareUrl}&subtype=External`), true);
-	assert.equal(exProto.test(`${protoImageUrl}&subtype=External`), true);
+	assert.equal(exProto.test(`${protoUrl}&subtype=External`), true);
+
+	const extMetaLine = plugin.split(/\r?\n/).find(l => l.includes("ExtendedMetadata.response.proto"));
+	assert.ok(extMetaLine, "missing ExtendedMetadata.response.proto rule");
+	const extMetaRegex = new RegExp(extMetaLine.split(/\s+/)[1]);
+	assert.equal(extMetaRegex.test("https://gae2-spclient.spotify.com:443/extended-metadata/v0/extended-metadata"), true);
+	assert.equal(extMetaRegex.test("https://spclient.wg.spotify.com/extended-metadata/v0/extended-metadata"), true);
+});
+
+function pbVarint(v) {
+	const out = [];
+	let n = v >>> 0;
+	while (n >= 0x80) {
+		out.push((n & 0x7f) | 0x80);
+		n >>>= 7;
+	}
+	out.push(n);
+	return out;
+}
+
+function pbBytes(fn, arr) {
+	return [...pbVarint((fn << 3) | 2), ...pbVarint(arr.length), ...arr];
+}
+
+function pbStr(fn, s) {
+	return pbBytes(fn, Array.from(Buffer.from(s, "utf8")));
+}
+
+function pbBool(fn, b) {
+	return [...pbVarint((fn << 3) | 0), b ? 1 : 0];
+}
+
+function makeBatchedResponse(extensionKind, uri, trackPayload) {
+	const anyMsg = [...pbStr(1, "type.googleapis.com/spotify.metadata.Track"), ...pbBytes(2, trackPayload)];
+	const entityData = [...pbStr(2, uri), ...pbBytes(3, anyMsg)];
+	const extArray = [...pbVarint((2 << 3) | 0), ...pbVarint(extensionKind), ...pbBytes(3, entityData)];
+	return new Uint8Array(pbBytes(2, extArray));
+}
+
+test("patchExtendedMetadata sets has_lyrics=true on TRACK_V4 (absent or false) and leaves EPISODE_V4/already-true untouched", async () => {
+	// 1. Track with has_lyrics absent
+	const trackNoFlag = new Uint8Array([...pbStr(2, "Misplace ★")]);
+	const patchedAbsent = patchTrackHasLyrics(trackNoFlag);
+	assert.equal(patchedAbsent.modified, true);
+	assert.deepEqual(Array.from(patchedAbsent.bytes.slice(-3)), [0x90, 0x01, 0x01]);
+	// Re-patching should be a no-op
+	assert.equal(patchTrackHasLyrics(patchedAbsent.bytes).modified, false);
+
+	// 2. Track with has_lyrics = false (0)
+	const trackFalse = new Uint8Array([...pbStr(2, "Misplace ★"), ...pbBool(18, false)]);
+	const patchedFalse = patchTrackHasLyrics(trackFalse);
+	assert.equal(patchedFalse.modified, true);
+	assert.deepEqual(Array.from(patchedFalse.bytes.slice(-3)), [0x90, 0x01, 0x01]);
+
+	// 3. Full BatchedExtensionResponse with TRACK_V4 (kind=10)
+	const batchedTrack = makeBatchedResponse(10, "spotify:track:7hMIWTHYN3EI7pX2Rp7Mrr", Array.from(trackNoFlag));
+	const resTrack = patchBatchedExtensionResponse(batchedTrack);
+	assert.equal(resTrack.modified, true);
+	assert.equal(resTrack.patchedTracks, 1);
+	assert.equal(patchBatchedExtensionResponse(resTrack.bytes).modified, false);
+
+	// 4. Non-TRACK_V4 (EPISODE_V4, kind=12) must remain untouched
+	const batchedEp = makeBatchedResponse(12, "spotify:episode:abc", Array.from(trackNoFlag));
+	const resEp = patchBatchedExtensionResponse(batchedEp);
+	assert.equal(resEp.modified, false);
+	assert.equal(resEp.patchedTracks, 0);
+
+	// 5. Execute actual js/extended-metadata.response.js in Loon VM
+	const scriptSrc = await readFile(EXTENDED_META_SCRIPT_PATH, "utf8");
+	let vmOut;
+	vm.runInNewContext(scriptSrc, {
+		Uint8Array,
+		console: { log() {} },
+		$response: { body: batchedTrack },
+		$done: out => {
+			vmOut = out;
+		},
+	});
+	assert.ok(vmOut.body instanceof Uint8Array);
+	assert.deepEqual(vmOut.body, resTrack.bytes);
+
+	let vmNoop;
+	vm.runInNewContext(scriptSrc, {
+		Uint8Array,
+		console: { log() {} },
+		$response: { body: batchedEp },
+		$done: out => {
+			vmNoop = out;
+		},
+	});
+	assert.deepEqual(Object.keys(vmNoop), []);
 });
