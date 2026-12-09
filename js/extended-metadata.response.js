@@ -153,12 +153,26 @@
 		return modified ? { bytes: concatBytes(parts), modified: true } : { bytes: dataBytes, modified: false };
 	}
 
+	function decodeAscii(bytes) {
+		let s = "";
+		for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+		return s;
+	}
+
 	function patchExtensionDataArray(arrBytes) {
 		const fields = parseFields(arrBytes);
-		if (!fields) return { bytes: arrBytes, modified: false, patchedTracks: 0 };
-		if (!fields.some(f => f.fieldNumber === 2 && f.wireType === 0 && f.varint === TRACK_V4_KIND)) {
-			return { bytes: arrBytes, modified: false, patchedTracks: 0 };
+		if (!fields) return { bytes: arrBytes, modified: false, patchedTracks: 0, kind: null, uris: [] };
+		const kindField = fields.find(f => f.fieldNumber === 2 && f.wireType === 0);
+		const kind = kindField ? kindField.varint : null;
+		const uris = [];
+		for (const f of fields) {
+			if (f.fieldNumber === 3 && f.wireType === 2 && f.payload.length > 0) {
+				const ef = parseFields(f.payload);
+				const uf = ef?.find(x => x.fieldNumber === 2 && x.wireType === 2);
+				if (uf && uris.length < 5) uris.push(decodeAscii(uf.payload));
+			}
 		}
+		if (kind !== TRACK_V4_KIND) return { bytes: arrBytes, modified: false, patchedTracks: 0, kind, uris };
 		let modified = false;
 		let patchedTracks = 0;
 		const parts = [];
@@ -174,19 +188,25 @@
 			}
 			parts.push(f.raw);
 		}
-		return modified ? { bytes: concatBytes(parts), modified: true, patchedTracks } : { bytes: arrBytes, modified: false, patchedTracks: 0 };
+		return modified ? { bytes: concatBytes(parts), modified: true, patchedTracks, kind, uris } : { bytes: arrBytes, modified: false, patchedTracks: 0, kind, uris };
 	}
 
 	function patchBatchedExtensionResponse(rawBytes) {
-		if (!(rawBytes instanceof Uint8Array) || rawBytes.length === 0) return { bytes: rawBytes, modified: false, patchedTracks: 0 };
+		if (!(rawBytes instanceof Uint8Array) || rawBytes.length === 0) return { bytes: rawBytes, modified: false, patchedTracks: 0, kinds: [], uris: [] };
 		const fields = parseFields(rawBytes);
-		if (!fields) return { bytes: rawBytes, modified: false, patchedTracks: 0 };
+		if (!fields) return { bytes: rawBytes, modified: false, patchedTracks: 0, kinds: [], uris: [] };
 		let modified = false;
 		let patchedTracks = 0;
+		const kinds = [];
+		const uris = [];
 		const parts = [];
 		for (const f of fields) {
 			if (f.fieldNumber === 2 && f.wireType === 2 && f.payload.length > 0) {
 				const patched = patchExtensionDataArray(f.payload);
+				if (patched.kind !== null) kinds.push(patched.kind);
+				for (const u of patched.uris) {
+					if (uris.length < 5 && !uris.includes(u)) uris.push(u);
+				}
 				if (patched.modified) {
 					parts.push(encodeLenDelimited(2, patched.bytes));
 					modified = true;
@@ -196,18 +216,20 @@
 			}
 			parts.push(f.raw);
 		}
-		return modified ? { bytes: concatBytes(parts), modified: true, patchedTracks } : { bytes: rawBytes, modified: false, patchedTracks: 0 };
+		return modified ? { bytes: concatBytes(parts), modified: true, patchedTracks, kinds, uris } : { bytes: rawBytes, modified: false, patchedTracks: 0, kinds, uris };
 	}
 
 	try {
 		const isQX = typeof $task !== "undefined";
 		const raw = isQX ? new Uint8Array($response.bodyBytes ?? []) : $response.body instanceof Uint8Array ? $response.body : new Uint8Array($response.body ?? []);
 		const res = patchBatchedExtensionResponse(raw);
+		console.log(`[ExtendedMetadata] kinds=${JSON.stringify(res.kinds)} uris=${JSON.stringify(res.uris)} patched=${res.patchedTracks} len=${raw.length}->${res.bytes.length}`);
 		if (res.modified) {
 			if (isQX) {
 				$done({ bodyBytes: res.bytes.buffer.slice(res.bytes.byteOffset, res.bytes.byteOffset + res.bytes.byteLength) });
 			} else {
-				$done({ body: res.bytes });
+				$response.body = res.bytes;
+				$done($response);
 			}
 			return;
 		}
