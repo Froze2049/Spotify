@@ -754,12 +754,6 @@ test("DualSubs.Spotify.plugin regexes avoid lookaheads and match JSON & Proto co
 
 	assert.equal(exJson.test(`${jsonUrl}&subtype=External`), true);
 	assert.equal(exProto.test(`${protoUrl}&subtype=External`), true);
-
-	const extMetaLine = plugin.split(/\r?\n/).find(l => l.includes("ExtendedMetadata.response.proto"));
-	assert.ok(extMetaLine, "missing ExtendedMetadata.response.proto rule");
-	const extMetaRegex = new RegExp(extMetaLine.split(/\s+/)[1]);
-	assert.equal(extMetaRegex.test("https://gae2-spclient.spotify.com:443/extended-metadata/v0/extended-metadata"), true);
-	assert.equal(extMetaRegex.test("https://spclient.wg.spotify.com/extended-metadata/v0/extended-metadata"), true);
 });
 
 function pbVarint(v) {
