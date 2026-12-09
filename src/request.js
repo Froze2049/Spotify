@@ -2,6 +2,7 @@ import { $app, Console, done, fetch, Lodash as _, Storage } from "@nsnanocat/uti
 import database from "./function/database.mjs";
 import setENV from "./function/setENV.mjs";
 import setCache from "./function/setCache.mjs";
+import { CACHE_VERSION, decideSubtype, fetchSpotifyTrackMeta, resolveNeteaseTrack, shouldReprobeCache } from "./function/externalLyrics.mjs";
 // 构造回复数据
 // biome-ignore lint/style/useConst: <explanation>
 let $response = undefined;
@@ -97,67 +98,61 @@ Console.info(`FORMAT: ${FORMAT}`);
 			if (url.pathname.startsWith("/color-lyrics/v2/track/")) {
 				const trackId = PATHs?.[3];
 				Console.debug(`trackId: ${trackId}`);
-				const _request = {
-					url: `https://open.spotify.com/oembed?url=https://open.spotify.com/track/${trackId}`,
-					headers: {
-						Accept: "application/json",
-						"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
-					},
-				};
-				//Console.debug(`_request: ${JSON.stringify(_request)}`);
-				const detectStutus = fetch($request);
-				const detectTrack = fetch(_request);
-				await Promise.allSettled([detectStutus, detectTrack]).then(results => {
-					switch (results[0].status) {
-						case "fulfilled": {
-							const response = results[0].value;
-							switch (response?.statusCode ?? response?.status) {
-								case 200:
-									if (Settings.Types.includes("Translate")) url.searchParams.set("subtype", "Translate");
-									else if (Settings.Types.includes("External")) url.searchParams.set("subtype", "External");
-									break;
-								case 401:
-								default:
-									break;
-								case 404:
-									if (Settings.Types.includes("External")) url.searchParams.set("subtype", "External");
-									break;
-							}
-							break;
-						}
-						case "rejected":
-							if (Settings.Types.includes("External")) url.searchParams.set("subtype", "External");
-							break;
+				const detectPromise = fetch({ ...$request, headers: { ...($request.headers || {}) }, timeout: 5 });
+				let trackInfo = Caches.Metadatas.Tracks.get(trackId);
+				if (trackInfo && !trackInfo.id) trackInfo.id = trackId;
+				let needSave = false;
+				if (!trackInfo?.track) {
+					const fetchedMeta = await fetchSpotifyTrackMeta(trackId, fetch);
+					if (fetchedMeta?.track) {
+						trackInfo = { ...(trackInfo || {}), ...fetchedMeta };
+						needSave = true;
 					}
-					switch (results[1].status) {
-						case "fulfilled": {
-							const response = results[1].value;
-							try {
-								const data = JSON.parse(response.body);
-								if (data?.title) {
-									const trackInfo = {
-										id: trackId,
-										track: data?.title,
-										album: undefined,
-										artist: data?.author_name ?? "",
-									};
-									// 写入数据
-									Caches.Metadatas.Tracks.set(trackId, trackInfo);
-									// 格式化缓存
-									Caches.Metadatas.Tracks = setCache(Caches.Metadatas.Tracks, Settings.CacheSize);
-									// 写入持久化储存
-									Storage.setItem(`@DualSubs.${"Spotify"}.Caches.Metadatas.Tracks`, Caches.Metadatas.Tracks);
-								}
-							} catch (e) {
-								Console.error("解析 oEmbed 响应失败:", e);
-							}
-							break;
+				}
+				const lrcVendor = Settings.LrcVendor || "NeteaseMusic";
+				const targetLang = Languages[1] || "ZH";
+				const useNeteaseProbe = Settings.Types.includes("External") && (lrcVendor === "NeteaseMusic" || lrcVendor === "NeteaseMusicNodeJS");
+				if (useNeteaseProbe && trackInfo?.track && shouldReprobeCache(trackInfo, targetLang)) {
+					const result = await resolveNeteaseTrack(trackInfo, fetch, targetLang);
+					if (!result.hadError) {
+						trackInfo.v = CACHE_VERSION;
+						trackInfo.checkedLang = targetLang;
+						trackInfo.checkedAt = Date.now();
+						trackInfo.externalTier = result.tier;
+						trackInfo.hasExternalLyric = result.tier > 0;
+						if (result.tier > 0 && result.songId) {
+							trackInfo.NeteaseMusic = { id: result.songId };
+						} else {
+							delete trackInfo.NeteaseMusic;
 						}
-						case "rejected":
-							Console.debug(`detectTrack.reason: ${JSON.stringify(results[1].reason)}`);
-							break;
+						needSave = true;
+					} else if (trackInfo.v !== CACHE_VERSION && trackInfo.NeteaseMusic) {
+						delete trackInfo.NeteaseMusic;
+						needSave = true;
 					}
+				}
+				if (needSave && trackInfo?.track) {
+					trackInfo.id = trackId;
+					Caches.Metadatas.Tracks.set(trackId, trackInfo);
+					Caches.Metadatas.Tracks = setCache(Caches.Metadatas.Tracks, Settings.CacheSize);
+					Storage.setItem(`@DualSubs.${"Spotify"}.Caches.Metadatas.Tracks`, Caches.Metadatas.Tracks);
+				}
+				let isOfficial200 = false;
+				try {
+					const detectStatus = await detectPromise;
+					isOfficial200 = (detectStatus?.statusCode ?? detectStatus?.status) === 200;
+				} catch (e) {
+					Console.debug(`detectStatus.error: ${e}`);
+				}
+				const effectiveTier = trackInfo?.v === CACHE_VERSION ? (trackInfo.externalTier ?? 0) : 0;
+				const subtype = decideSubtype({
+					types: Settings.Types,
+					lrcVendor,
+					externalTier: effectiveTier,
+					isOfficial200,
 				});
+				if (subtype) url.searchParams.set("subtype", subtype);
+				else url.searchParams.delete("subtype");
 			}
 		case "HEAD":
 		case "OPTIONS":
